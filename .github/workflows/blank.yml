@@ -31,7 +31,7 @@ jobs:
           $out = New-Object System.Collections.Generic.List[string]
           $src = Get-ChildItem otx -Recurse -Include combat.cpp,tile.cpp,game.cpp,spells.cpp,items.cpp,item.cpp,condition.cpp,creature.cpp,player.cpp -File
 
-          foreach ($pat in 'TILESTATE_PROTECTIONZONE','isMagicField','MagicField','FLAG_PATHBLOCK','TILESTATE_NOPVPZONE') {
+          foreach ($pat in 'TILESTATE_PROTECTIONZONE','isMagicField','MagicField','FLAG_PATHBLOCK','TILESTATE_NOPVPZONE','ITEM_MAGICWALL_SAFE','ITEM_FIREFIELD_SAFE') {
             $out.Add("")
             $out.Add("################ $pat ################")
             $hits = $src | Select-String -Pattern $pat -Context 2,4 | Select-Object -First 40
@@ -244,6 +244,36 @@ jobs:
           [IO.File]::WriteAllText($f.FullName, $t, $latin1)
           Copy-Item $f.FullName patched_game.cpp -Force
           Write-Host "PATCHED damage bonus in $($f.FullName)"
+
+      - name: Patch fields (disable _SAFE field conversion)
+        if: ${{ inputs.dump_only != 'true' }}
+        shell: pwsh
+        run: |
+          $f = Get-ChildItem otx -Recurse -Filter combat.cpp | Where-Object { $_.FullName -match '[\\/]src[\\/]' } | Select-Object -First 1
+          if (-not $f) { $f = Get-ChildItem otx -Recurse -Filter combat.cpp | Select-Object -First 1 }
+          if (-not $f) { Write-Host "combat.cpp not found"; exit 1 }
+          Write-Host "File: $($f.FullName)"
+
+          $latin1 = [Text.Encoding]::GetEncoding(28591)
+          $t = [IO.File]::ReadAllText($f.FullName, $latin1)
+          if ($t.Contains('OTX_NO_SAFE_FIELDS')) { Write-Host "already patched"; exit 0 }
+
+          $rx = [regex]'if\s*\(\s*\(\s*\(\s*g_game\.getWorldType\(\s*player\s*\)\s*==\s*WORLDTYPE_OPTIONAL\s*\|\|\s*g_config\.getBool\(\s*ConfigManager::OPTIONAL_PROTECTION\s*\)\s*\)\s*&&\s*!\s*tile->hasFlag\(\s*TILESTATE_HARDCOREZONE\s*\)\s*\)\s*\|\|\s*tile->hasFlag\(\s*TILESTATE_OPTIONALZONE\s*\)\s*\)'
+          $m = $rx.Match($t)
+          if (-not $m.Success) {
+            Write-Host "SAFE condition not found in combat.cpp. Lines around ITEM_FIREFIELD_SAFE:"
+            $ctx = Select-String -Path $f.FullName -Pattern 'ITEM_FIREFIELD_SAFE|OPTIONAL_PROTECTION|TILESTATE_HARDCOREZONE' -Context 4,4 | ForEach-Object { "$($_.LineNumber): $($_.Line)" }
+            $ctx
+            "ERROR: SAFE field condition not found in combat.cpp" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            $ctx | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            exit 1
+          }
+          Write-Host "Matched: $($m.Value)"
+
+          $t = $t.Remove($m.Index, $m.Length).Insert($m.Index, '/*OTX_NO_SAFE_FIELDS*/ if(false)')
+          [IO.File]::WriteAllText($f.FullName, $t, $latin1)
+          Copy-Item $f.FullName patched_combat.cpp -Force
+          Write-Host "PATCHED combat.cpp: SAFE field conversion disabled"
 
       - name: Cache Boost
         if: ${{ inputs.dump_only != 'true' }}
@@ -626,6 +656,7 @@ jobs:
             vcpkg-*.log
             otx/Directory.Build.targets
             patched_game.cpp
+            patched_combat.cpp
             debug_combatChangeHealth.txt
             debug_drain.txt
           if-no-files-found: ignore
