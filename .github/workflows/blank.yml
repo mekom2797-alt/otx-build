@@ -10,6 +10,10 @@ on:
         description: "SDK zip URL (only for otxserv3, leave empty for otxserv2)"
         required: false
         default: ""
+      dump_only:
+        description: "true = only dump field/PZ source code (fast, no build)"
+        required: false
+        default: "false"
 
 jobs:
   windows:
@@ -21,7 +25,51 @@ jobs:
           git clone --depth 1 --branch "${{ inputs.branch }}" https://github.com/mattyx14/otxserver.git otx
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      - name: Dump field/PZ code
+        shell: pwsh
+        run: |
+          $out = New-Object System.Collections.Generic.List[string]
+          $src = Get-ChildItem otx -Recurse -Include combat.cpp,tile.cpp,game.cpp,spells.cpp,items.cpp,item.cpp,condition.cpp,creature.cpp,player.cpp -File
+
+          foreach ($pat in 'TILESTATE_PROTECTIONZONE','isMagicField','MagicField','FLAG_PATHBLOCK','TILESTATE_NOPVPZONE') {
+            $out.Add("")
+            $out.Add("################ $pat ################")
+            $hits = $src | Select-String -Pattern $pat -Context 2,4 | Select-Object -First 40
+            foreach ($h in $hits) {
+              $out.Add("--- $($h.Filename):$($h.LineNumber)")
+              foreach ($l in $h.Context.PreContext) { $out.Add($l) }
+              $out.Add($h.Line)
+              foreach ($l in $h.Context.PostContext) { $out.Add($l) }
+            }
+          }
+
+          foreach ($fn in 'Combat::combatTileEffects','Combat::CombatFunc','Combat::doCombat','Tile::__queryAdd','Tile::queryAdd','Game::internalAddItem','Game::placeItem') {
+            foreach ($f in ($src | Where-Object { $_.Name -in 'combat.cpp','tile.cpp','game.cpp' })) {
+              $t = Get-Content $f.FullName -Raw
+              $i = $t.IndexOf($fn)
+              if ($i -ge 0) {
+                $out.Add("")
+                $out.Add("################ $fn in $($f.Name) ################")
+                $out.Add($t.Substring($i, [Math]::Min(3500, $t.Length - $i)))
+              }
+            }
+          }
+
+          $out.Add("")
+          $out.Add("################ DATA: field runes ################")
+          $data = Get-ChildItem otx -Recurse -Include spells.xml,actions.xml -File
+          $out.AddRange([string[]]@($data | Select-String -Pattern 'Magic Wall|Fire Field|Energy Field|Poison Field|Great Fire Bomb|Fire Bomb|Wild Growth' |
+            ForEach-Object { "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }))
+
+          $out | Select-Object -First 2500 | Set-Content -Path dump_field.txt -Encoding utf8
+          "### dump_field.txt (full file is in the otx-log artifact)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          ($out | Select-Object -First 400) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          Write-Host "dump lines: $($out.Count)"
+
       - name: Patch damage bonus (items damagepercent + reset storage 14335)
+        if: ${{ inputs.dump_only != 'true' }}
         shell: pwsh
         run: |
           $f = Get-ChildItem otx -Recurse -Filter game.cpp | Where-Object { $_.FullName -match '[\\/]src[\\/]' } | Select-Object -First 1
@@ -43,7 +91,7 @@ jobs:
             Write-Host "combatChangeHealth signature not found. Overloads in file:"
             $sigs = Select-String -Path $f.FullName -Pattern 'Game::combatChangeHealth' | ForEach-Object { "$($_.LineNumber): $($_.Line.Trim())" }
             $sigs
-            ("=== combatChangeHealth lines in " + $f.FullName) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8
+            ("=== combatChangeHealth lines in " + $f.FullName) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
             $sigs | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
             exit 1
           }
@@ -198,6 +246,7 @@ jobs:
           Write-Host "PATCHED damage bonus in $($f.FullName)"
 
       - name: Cache Boost
+        if: ${{ inputs.dump_only != 'true' }}
         id: boostcache
         uses: actions/cache@v4
         with:
@@ -205,7 +254,7 @@ jobs:
           key: boost-1.84-msvc14.3
 
       - name: Install Boost 1.84
-        if: steps.boostcache.outputs.cache-hit != 'true'
+        if: ${{ inputs.dump_only != 'true' && steps.boostcache.outputs.cache-hit != 'true' }}
         shell: pwsh
         run: |
           curl.exe -L -o boost.exe "https://sourceforge.net/projects/boost/files/boost-binaries/1.84.0/boost_1_84_0-msvc-14.3-64.exe/download"
@@ -214,7 +263,7 @@ jobs:
           if (-not (Test-Path C:\local\boost_1_84_0\boost)) { Write-Host "Boost install failed"; exit 1 }
 
       - name: Install SDK (optional)
-        if: ${{ inputs.sdk_url != '' }}
+        if: ${{ inputs.dump_only != 'true' && inputs.sdk_url != '' }}
         shell: pwsh
         run: |
           curl.exe -L -o sdk.zip "${{ inputs.sdk_url }}"
@@ -225,6 +274,7 @@ jobs:
           Add-Content $env:GITHUB_ENV "SDK-NOBOOST=$root"
 
       - name: Cache vcpkg libs
+        if: ${{ inputs.dump_only != 'true' }}
         id: vcpkgcache
         uses: actions/cache@v4
         with:
@@ -232,13 +282,14 @@ jobs:
           key: vcpkg-otx-luajit-libxml2-mariadb-openssl-zlib-mpir-sqlite3-v1
 
       - name: Install vcpkg libs
-        if: steps.vcpkgcache.outputs.cache-hit != 'true'
+        if: ${{ inputs.dump_only != 'true' && steps.vcpkgcache.outputs.cache-hit != 'true' }}
         shell: pwsh
         run: |
           $vc = $env:VCPKG_INSTALLATION_ROOT
           & "$vc\vcpkg.exe" install luajit:x64-windows libxml2:x64-windows libmariadb:x64-windows openssl:x64-windows zlib:x64-windows mpir:x64-windows sqlite3:x64-windows --disable-metrics
 
       - name: List vcpkg libs
+        if: ${{ inputs.dump_only != 'true' }}
         shell: pwsh
         run: |
           $inst = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
@@ -248,6 +299,7 @@ jobs:
           Get-ChildItem "$inst\lib" -Filter *.lib | Select-Object -ExpandProperty Name
 
       - name: Inspect project dependencies
+        if: ${{ inputs.dump_only != 'true' }}
         shell: pwsh
         run: |
           $proj = Get-ChildItem otx -Recurse -Filter TheOTXServer.vcxproj | Select-Object -First 1
@@ -259,6 +311,7 @@ jobs:
           }
 
       - name: Build with auto-fix
+        if: ${{ inputs.dump_only != 'true' }}
         id: build
         shell: pwsh
         run: |
@@ -534,9 +587,10 @@ jobs:
                   ForEach-Object { $_.Line.Trim() } | Select-Object -Unique | Select-Object -Last 80
           } else { $s += "build.log not found" }
           $s
-          $s | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          $s | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Collect
+        if: ${{ inputs.dump_only != 'true' }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
@@ -557,6 +611,7 @@ jobs:
           Get-ChildItem out
 
       - uses: actions/upload-artifact@v4
+        if: ${{ inputs.dump_only != 'true' }}
         with:
           name: otx-windows
           path: out
@@ -566,6 +621,7 @@ jobs:
         with:
           name: otx-log
           path: |
+            dump_field.txt
             build.log
             vcpkg-*.log
             otx/Directory.Build.targets
