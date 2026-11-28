@@ -321,6 +321,40 @@ jobs:
           Copy-Item $f.FullName patched_combat.cpp -Force
           Write-Host "PATCHED combat.cpp: caster name on magic wall / wild growth"
 
+      - name: Patch remove Position from look
+        if: ${{ inputs.dump_only != 'true' }}
+        shell: pwsh
+        run: |
+          $latin1 = [Text.Encoding]::GetEncoding(28591)
+          $rx = [regex]'(?m)^[ \t]*(?:else[ \t]+)?(?:if\s*\([^;{}]*\)\s*)?[^;{}\r\n]*"[^"\r\n]*Position:[^;]*;'
+          $log = New-Object System.Collections.Generic.List[string]
+
+          $all = Get-ChildItem otx -Recurse -Include *.cpp -File | Where-Object { $_.FullName -match '[\\/]src[\\/]' }
+          if (-not $all) { $all = Get-ChildItem otx -Recurse -Include *.cpp -File }
+          $first = $all | Where-Object { $_.Name -eq 'game.cpp' }
+
+          foreach ($set in @($first, $all)) {
+            if ($log.Count -gt 0) { break }
+            foreach ($f in $set) {
+              $t = [IO.File]::ReadAllText($f.FullName, $latin1)
+              if ($t.Contains('OTX_NO_POSITION')) { continue }
+              $ms = $rx.Matches($t)
+              if ($ms.Count -eq 0) { continue }
+              foreach ($m in $ms) { $log.Add("$($f.Name): $($m.Value.Trim())") }
+              $t = $rx.Replace($t, { param($m) '/*OTX_NO_POSITION*/ if(false) { ' + $m.Value + ' }' })
+              [IO.File]::WriteAllText($f.FullName, $t, $latin1)
+            }
+          }
+
+          if ($log.Count -eq 0) {
+            Write-Host "WARNING: no Position: line found in .cpp files"
+            "WARNING: no 'Position:' line found in C++ source (it may come from Lua/data)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          } else {
+            $log | Set-Content patched_position.txt -Encoding utf8
+            "### Position patched in:" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            $log | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+
       - name: Cache Boost
         if: ${{ inputs.dump_only != 'true' }}
         id: boostcache
@@ -704,6 +738,7 @@ jobs:
             otx/Directory.Build.targets
             patched_game.cpp
             patched_combat.cpp
+            patched_position.txt
             debug_combatChangeHealth.txt
             debug_drain.txt
           if-no-files-found: ignore
