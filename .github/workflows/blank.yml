@@ -108,6 +108,21 @@ jobs:
             '			reset = r * 2.5;',
             '	}',
             '	return items + reset;',
+            '}',
+            'static double otxGetLeechPercent(Player* player, const char* key)',
+            '{',
+            '    if(!player)',
+            '        return 0.0;',
+            '    double total = 0.0;',
+            '    slots_t hands[2] = {SLOT_RIGHT, SLOT_LEFT};',
+            '    for(int32_t i = 0; i < 2; ++i)',
+            '    {',
+            '        Item* item = player->getInventoryItem(hands[i]);',
+            '        if(!item)',
+            '            continue;',
+            '        total += otxAnyToDouble(item->getAttribute(key));',
+            '    }',
+            '    return total;',
             '}'
           )
           $helper = ($helperLines -join "`n") + "`n`n"
@@ -122,9 +137,60 @@ jobs:
           )
           $call = ($callLines -join "`n").Replace('@HC@', $hc).Replace('@ATT@', $att).Replace('@TGT@', $tgt)
 
-          # Insert the call first (later position), then the helper (earlier position)
-          $t = $t.Insert($m.Index + $m.Length, "`n" + $call + "`n")
-          $t = $t.Insert($m.Index, $helper)
+          # --- Leech: hook the real drainHealth call (final damage, after armor/defense) inside combatChangeHealth ---
+          $defs = [regex]::Matches($t, '(?m)^[^\r\n;{}]*\bGame::(\w+)\s*\(')
+          $drainRx = [regex]'(?<tgt>\w+)\s*->\s*drainHealth\s*\(\s*(?<att>\w+)\s*,\s*(?<ct>[\w:]+)\s*,\s*(?<dmg>-?\w+)\s*\)\s*;'
+          $dm = $null
+          foreach ($cand in $drainRx.Matches($t)) {
+            $owner = $null
+            foreach ($d in $defs) { if ($d.Index -lt $cand.Index) { $owner = $d } else { break } }
+            if ($owner -and $owner.Groups[1].Value -eq 'combatChangeHealth') { $dm = $cand; break }
+          }
+
+          $ops = New-Object System.Collections.ArrayList
+          [void]$ops.Add(@{ Index = $m.Index; Length = 0; Text = $helper })
+          [void]$ops.Add(@{ Index = ($m.Index + $m.Length); Length = 0; Text = ("`n" + $call + "`n") })
+
+          if ($dm) {
+            $lAtt = $dm.Groups['att'].Value
+            $lTgt = $dm.Groups['tgt'].Value
+            $lDmg = $dm.Groups['dmg'].Value
+            Write-Host "Leech hook at: $($dm.Value)"
+            $ctxStart = [Math]::Max(0, $dm.Index - 600)
+            $ctxLen = [Math]::Min(1200, $t.Length - $ctxStart)
+            Set-Content -Path debug_drain.txt -Value $t.Substring($ctxStart, $ctxLen) -Encoding utf8
+            $leechLines = @(
+              '{ @ORIG@',
+              '    if(@ATT@ && @ATT@ != @TGT@ && @ATT@->getPlayer() && (@DMG@) > 0)',
+              '    {',
+              '        double otxLife = otxGetLeechPercent(@ATT@->getPlayer(), "LULifeLeech");',
+              '        double otxMana = otxGetLeechPercent(@ATT@->getPlayer(), "LUManaLeech");',
+              '        if(otxLife > 0.0)',
+              '        {',
+              '            int32_t otxHeal = (int32_t)((@DMG@) * otxLife / 100.0);',
+              '            if(otxHeal > 0)',
+              '                combatChangeHealth(COMBAT_HEALING, NULL, @ATT@, otxHeal);',
+              '        }',
+              '        if(otxMana > 0.0)',
+              '        {',
+              '            int32_t otxMn = (int32_t)((@DMG@) * otxMana / 100.0);',
+              '            if(otxMn > 0)',
+              '                combatChangeMana(NULL, @ATT@, otxMn);',
+              '        }',
+              '    }',
+              '}'
+            )
+            $leechText = ($leechLines -join "`n").Replace('@ORIG@', $dm.Value).Replace('@ATT@', $lAtt).Replace('@TGT@', $lTgt).Replace('@DMG@', $lDmg)
+            [void]$ops.Add(@{ Index = $dm.Index; Length = $dm.Length; Text = $leechText })
+          } else {
+            Write-Host "WARNING: drainHealth call not found inside combatChangeHealth - leech NOT patched"
+            "WARNING: leech not patched (drainHealth call not found in combatChangeHealth)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+
+          # Apply from the last position to the first so earlier indexes stay valid
+          foreach ($op in ($ops | Sort-Object { $_.Index } -Descending)) {
+            $t = $t.Remove($op.Index, $op.Length).Insert($op.Index, $op.Text)
+          }
           [IO.File]::WriteAllText($f.FullName, $t, $latin1)
           Copy-Item $f.FullName patched_game.cpp -Force
           Write-Host "PATCHED damage bonus in $($f.FullName)"
@@ -503,4 +569,5 @@ jobs:
             otx/Directory.Build.targets
             patched_game.cpp
             debug_combatChangeHealth.txt
+            debug_drain.txt
           if-no-files-found: ignore
