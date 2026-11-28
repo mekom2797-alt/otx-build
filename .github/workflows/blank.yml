@@ -11,7 +11,7 @@ on:
         required: false
         default: ""
       dump_only:
-        description: "true = only dump field/PZ source code (fast, no build)"
+        description: "true = only dump field/PZ/Position source code (fast, no build)"
         required: false
         default: "false"
 
@@ -64,9 +64,29 @@ jobs:
           $out | Select-Object -First 2500 | Set-Content -Path dump_field.txt -Encoding utf8
           "### dump_field.txt (full file is in the otx-log artifact)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-          ($out | Select-Object -First 400) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          ($out | Select-Object -First 200) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           Write-Host "dump lines: $($out.Count)"
+
+      - name: Find "Position:" in look
+        shell: pwsh
+        run: |
+          $out = New-Object System.Collections.Generic.List[string]
+          $files = Get-ChildItem otx -Recurse -Include *.cpp,*.h,*.lua,*.xml -File
+          foreach ($pat in 'Position:','"Position','onLook') {
+            $out.Add("################ $pat ################")
+            foreach ($h in ($files | Select-String -SimpleMatch $pat -Context 6,6 | Select-Object -First 25)) {
+              $out.Add("--- $($h.Path):$($h.LineNumber)")
+              foreach ($l in $h.Context.PreContext) { $out.Add($l) }
+              $out.Add($h.Line)
+              foreach ($l in $h.Context.PostContext) { $out.Add($l) }
+            }
+          }
+          $out | Select-Object -First 1500 | Set-Content -Path dump_position.txt -Encoding utf8
+          "### dump_position.txt (full file is in the otx-log artifact)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          ($out | Select-Object -First 300) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Patch damage bonus (items damagepercent + reset storage 14335)
         if: ${{ inputs.dump_only != 'true' }}
@@ -274,6 +294,32 @@ jobs:
           [IO.File]::WriteAllText($f.FullName, $t, $latin1)
           Copy-Item $f.FullName patched_combat.cpp -Force
           Write-Host "PATCHED combat.cpp: SAFE field conversion disabled"
+
+      - name: Patch fields (show caster name on look)
+        if: ${{ inputs.dump_only != 'true' }}
+        shell: pwsh
+        run: |
+          $f = Get-ChildItem otx -Recurse -Filter combat.cpp | Where-Object { $_.FullName -match '[\\/]src[\\/]' } | Select-Object -First 1
+          if (-not $f) { $f = Get-ChildItem otx -Recurse -Filter combat.cpp | Select-Object -First 1 }
+          if (-not $f) { Write-Host "combat.cpp not found"; exit 1 }
+
+          $latin1 = [Text.Encoding]::GetEncoding(28591)
+          $t = [IO.File]::ReadAllText($f.FullName, $latin1)
+          if ($t.Contains('OTX_FIELD_OWNER_DESC')) { Write-Host "already patched"; exit 0 }
+
+          $rx = [regex]'item->setOwner\(\s*caster->getID\(\)\s*\)\s*;'
+          $m = $rx.Match($t)
+          if (-not $m.Success) {
+            Write-Host "setOwner line not found in combat.cpp"
+            "ERROR: item->setOwner(caster->getID()) not found in combat.cpp" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            exit 1
+          }
+
+          $add = $m.Value + ' /*OTX_FIELD_OWNER_DESC*/ if(player && (itemId == ITEM_MAGICWALL || itemId == ITEM_WILDGROWTH)) item->setSpecialDescription("Created by " + player->getName() + ".");'
+          $t = $t.Remove($m.Index, $m.Length).Insert($m.Index, $add)
+          [IO.File]::WriteAllText($f.FullName, $t, $latin1)
+          Copy-Item $f.FullName patched_combat.cpp -Force
+          Write-Host "PATCHED combat.cpp: caster name on magic wall / wild growth"
 
       - name: Cache Boost
         if: ${{ inputs.dump_only != 'true' }}
@@ -652,6 +698,7 @@ jobs:
           name: otx-log
           path: |
             dump_field.txt
+            dump_position.txt
             build.log
             vcpkg-*.log
             otx/Directory.Build.targets
