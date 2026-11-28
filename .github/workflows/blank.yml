@@ -59,6 +59,8 @@ jobs:
 
           $helperLines = @(
             '/*OTX_DMG_BONUS*/',
+            '// Safety ceiling for damage% from equipped items (practically unlimited). Reset bonus is added on top.',
+            'static const double OTX_MAX_ITEM_DMG_PERCENT = 1000000.0;',
             'static double otxAnyToDouble(const boost::any& v)',
             '{',
             '	if(v.empty())',
@@ -95,15 +97,15 @@ jobs:
             '			continue;',
             '		items += otxAnyToDouble(item->getAttribute("damagepercent"));',
             '	}',
-            '	if(items > 20.0)',
-            '		items = 20.0;',
+            '	if(items > OTX_MAX_ITEM_DMG_PERCENT)',
+            '		items = OTX_MAX_ITEM_DMG_PERCENT;',
             '	double reset = 0.0;',
             '	std::string rs;',
             '	if(player->getStorage("14335", rs))',
             '	{',
             '		int32_t r = atoi(rs.c_str());',
-            '		if(r > 200)',
-            '			r = 200;',
+            '		if(r > 1000000)',
+            '			r = 1000000;',
             '		if(r > 0)',
             '			reset = r * 2.5;',
             '	}',
@@ -132,14 +134,14 @@ jobs:
             '	{',
             '		double otxBonus = otxGetDamageBonusPercent(@ATT@->getPlayer());',
             '		if(otxBonus > 0.0)',
-            '			@HC@ = (int32_t)(@HC@ * (1.0 + otxBonus / 100.0));',
+            '			{ double otxNew = (double)@HC@ * (1.0 + otxBonus / 100.0); if(otxNew < -2000000000.0) otxNew = -2000000000.0; @HC@ = (int32_t)otxNew; }',
             '	}'
           )
           $call = ($callLines -join "`n").Replace('@HC@', $hc).Replace('@ATT@', $att).Replace('@TGT@', $tgt)
 
           # --- Leech: hook the real drainHealth call (final damage, after armor/defense) inside combatChangeHealth ---
           $defs = [regex]::Matches($t, '(?m)^[^\r\n;{}]*\bGame::(\w+)\s*\(')
-          $drainRx = [regex]'(?<tgt>\w+)\s*->\s*drainHealth\s*\(\s*(?<att>\w+)\s*,\s*(?<ct>[\w:]+)\s*,\s*(?<dmg>-?\w+)\s*\)\s*;'
+          $drainRx = [regex]'(?<tgt>\w+)\s*->\s*drainHealth\s*\(\s*(?<att>\w+)\s*,\s*(?<ct>[^,()]+)\s*,\s*(?<dmg>-?\w+)\s*\)\s*;'
           $dm = $null
           foreach ($cand in $drainRx.Matches($t)) {
             $owner = $null
