@@ -1,22 +1,14 @@
-name: Build OTX 860
+name: Dump Mounts 2
 
 on:
   workflow_dispatch:
     inputs:
       branch:
-        description: "otxserv2 (OTX 2.16, 8.60) or otxserv3 (OTX 3.8)"
+        description: "otxserv2"
         default: "otxserv2"
-      sdk_url:
-        description: "SDK zip URL (only for otxserv3, leave empty for otxserv2)"
-        required: false
-        default: ""
-      dump_only:
-        description: "true = only dump field/PZ/Position source code (fast, no build)"
-        required: false
-        default: "false"
 
 jobs:
-  windows:
+  dump:
     runs-on: windows-2022
     steps:
       - name: Clone OTX
@@ -25,21 +17,26 @@ jobs:
           git clone --depth 1 --branch "${{ inputs.branch }}" https://github.com/mattyx14/otxserver.git otx
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
-      - name: Find mounts/auras support
+      - name: Find mounts files
         shell: pwsh
         run: |
-          $files = Get-ChildItem otx -Recurse -Include *.cpp,*.h,*.xml -File
-          $out = foreach ($pat in 'lookMount','mount','lookAura','aura','lookWings','outfits.xml') {
-            "######## $pat"
-            $files | Select-String -SimpleMatch $pat | Select-Object -First 15 |
-              ForEach-Object { "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
-          }
-          $out | Set-Content dump_mounts.txt -Encoding utf8
-          $out | Select-Object -First 150 | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          $out = @()
+          $out += "######## files named *mount* or *outfit*"
+          $out += Get-ChildItem otx -Recurse -File | Where-Object { $_.Name -match 'mount|outfit' } | ForEach-Object { $_.FullName }
+          $out += ""
+          $out += "######## outfits.xml head"
+          $o = Get-ChildItem otx -Recurse -Filter outfits.xml | Select-Object -First 1
+          if ($o) { $out += Get-Content $o.FullName -TotalCount 40 }
+          $out += ""
+          $out += "######## outfit.cpp: mount parsing"
+          $c = Get-ChildItem otx -Recurse -Filter outfit.cpp | Select-Object -First 1
+          if ($c) { $out += Select-String -Path $c.FullName -Pattern 'mount|Mount' | ForEach-Object { "$($_.LineNumber): $($_.Line.Trim())" } }
+          $out | Set-Content dump_mounts2.txt -Encoding utf8
+          $out | Select-Object -First 200 | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: otx-mounts-dump
-          path: dump_mounts.txt
+          name: otx-mounts-dump2
+          path: dump_mounts2.txt
           if-no-files-found: ignore
