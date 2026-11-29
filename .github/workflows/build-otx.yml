@@ -10,6 +10,10 @@ on:
         description: "SDK zip URL (only for otxserv3, leave empty for otxserv2)"
         required: false
         default: ""
+      dump_only:
+        description: "true = only dump field/PZ/Position source code (fast, no build)"
+        required: false
+        default: "false"
 
 jobs:
   windows:
@@ -21,7 +25,71 @@ jobs:
           git clone --depth 1 --branch "${{ inputs.branch }}" https://github.com/mattyx14/otxserver.git otx
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      - name: Dump field/PZ code
+        shell: pwsh
+        run: |
+          $out = New-Object System.Collections.Generic.List[string]
+          $src = Get-ChildItem otx -Recurse -Include combat.cpp,tile.cpp,game.cpp,spells.cpp,items.cpp,item.cpp,condition.cpp,creature.cpp,player.cpp -File
+
+          foreach ($pat in 'TILESTATE_PROTECTIONZONE','isMagicField','MagicField','FLAG_PATHBLOCK','TILESTATE_NOPVPZONE','ITEM_MAGICWALL_SAFE','ITEM_FIREFIELD_SAFE') {
+            $out.Add("")
+            $out.Add("################ $pat ################")
+            $hits = $src | Select-String -Pattern $pat -Context 2,4 | Select-Object -First 40
+            foreach ($h in $hits) {
+              $out.Add("--- $($h.Filename):$($h.LineNumber)")
+              foreach ($l in $h.Context.PreContext) { $out.Add($l) }
+              $out.Add($h.Line)
+              foreach ($l in $h.Context.PostContext) { $out.Add($l) }
+            }
+          }
+
+          foreach ($fn in 'Combat::combatTileEffects','Combat::CombatFunc','Combat::doCombat','Tile::__queryAdd','Tile::queryAdd','Game::internalAddItem','Game::placeItem') {
+            foreach ($f in ($src | Where-Object { $_.Name -in 'combat.cpp','tile.cpp','game.cpp' })) {
+              $t = Get-Content $f.FullName -Raw
+              $i = $t.IndexOf($fn)
+              if ($i -ge 0) {
+                $out.Add("")
+                $out.Add("################ $fn in $($f.Name) ################")
+                $out.Add($t.Substring($i, [Math]::Min(3500, $t.Length - $i)))
+              }
+            }
+          }
+
+          $out.Add("")
+          $out.Add("################ DATA: field runes ################")
+          $data = Get-ChildItem otx -Recurse -Include spells.xml,actions.xml -File
+          $out.AddRange([string[]]@($data | Select-String -Pattern 'Magic Wall|Fire Field|Energy Field|Poison Field|Great Fire Bomb|Fire Bomb|Wild Growth' |
+            ForEach-Object { "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }))
+
+          $out | Select-Object -First 2500 | Set-Content -Path dump_field.txt -Encoding utf8
+          "### dump_field.txt (full file is in the otx-log artifact)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          ($out | Select-Object -First 200) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          Write-Host "dump lines: $($out.Count)"
+
+      - name: Find "Position:" in look
+        shell: pwsh
+        run: |
+          $out = New-Object System.Collections.Generic.List[string]
+          $files = Get-ChildItem otx -Recurse -Include *.cpp,*.h,*.lua,*.xml -File
+          foreach ($pat in 'Position:','"Position','onLook') {
+            $out.Add("################ $pat ################")
+            foreach ($h in ($files | Select-String -SimpleMatch $pat -Context 6,6 | Select-Object -First 25)) {
+              $out.Add("--- $($h.Path):$($h.LineNumber)")
+              foreach ($l in $h.Context.PreContext) { $out.Add($l) }
+              $out.Add($h.Line)
+              foreach ($l in $h.Context.PostContext) { $out.Add($l) }
+            }
+          }
+          $out | Select-Object -First 1500 | Set-Content -Path dump_position.txt -Encoding utf8
+          "### dump_position.txt (full file is in the otx-log artifact)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          ($out | Select-Object -First 300) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
       - name: Patch damage bonus (items damagepercent + reset storage 14335)
+        if: ${{ inputs.dump_only != 'true' }}
         shell: pwsh
         run: |
           $f = Get-ChildItem otx -Recurse -Filter game.cpp | Where-Object { $_.FullName -match '[\\/]src[\\/]' } | Select-Object -First 1
@@ -43,7 +111,7 @@ jobs:
             Write-Host "combatChangeHealth signature not found. Overloads in file:"
             $sigs = Select-String -Path $f.FullName -Pattern 'Game::combatChangeHealth' | ForEach-Object { "$($_.LineNumber): $($_.Line.Trim())" }
             $sigs
-            ("=== combatChangeHealth lines in " + $f.FullName) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8
+            ("=== combatChangeHealth lines in " + $f.FullName) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
             $sigs | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
             exit 1
           }
@@ -59,6 +127,8 @@ jobs:
 
           $helperLines = @(
             '/*OTX_DMG_BONUS*/',
+            '// Safety ceiling for damage% from equipped items (practically unlimited). Reset bonus is added on top.',
+            'static const double OTX_MAX_ITEM_DMG_PERCENT = 1000000.0;',
             'static double otxAnyToDouble(const boost::any& v)',
             '{',
             '	if(v.empty())',
@@ -93,21 +163,36 @@ jobs:
             '		Item* item = player->getInventoryItem((slots_t)s);',
             '		if(!item)',
             '			continue;',
-            '		items += otxAnyToDouble(item->getAttribute(std::string("damagepercent")));',
+            '		items += otxAnyToDouble(item->getAttribute("damagepercent"));',
             '	}',
-            '	if(items > 20.0)',
-            '		items = 20.0;',
+            '	if(items > OTX_MAX_ITEM_DMG_PERCENT)',
+            '		items = OTX_MAX_ITEM_DMG_PERCENT;',
             '	double reset = 0.0;',
             '	std::string rs;',
-            '	if(player->getStorage(14335, rs))',
+            '	if(player->getStorage("14335", rs))',
             '	{',
             '		int32_t r = atoi(rs.c_str());',
-            '		if(r > 200)',
-            '			r = 200;',
+            '		if(r > 1000000)',
+            '			r = 1000000;',
             '		if(r > 0)',
             '			reset = r * 2.5;',
             '	}',
             '	return items + reset;',
+            '}',
+            'static double otxGetLeechPercent(Player* player, const char* key)',
+            '{',
+            '    if(!player)',
+            '        return 0.0;',
+            '    double total = 0.0;',
+            '    slots_t hands[2] = {SLOT_RIGHT, SLOT_LEFT};',
+            '    for(int32_t i = 0; i < 2; ++i)',
+            '    {',
+            '        Item* item = player->getInventoryItem(hands[i]);',
+            '        if(!item)',
+            '            continue;',
+            '        total += otxAnyToDouble(item->getAttribute(key));',
+            '    }',
+            '    return total;',
             '}'
           )
           $helper = ($helperLines -join "`n") + "`n`n"
@@ -117,19 +202,127 @@ jobs:
             '	{',
             '		double otxBonus = otxGetDamageBonusPercent(@ATT@->getPlayer());',
             '		if(otxBonus > 0.0)',
-            '			@HC@ = (int32_t)(@HC@ * (1.0 + otxBonus / 100.0));',
+            '			{ double otxNew = (double)@HC@ * (1.0 + otxBonus / 100.0); if(otxNew < -2000000000.0) otxNew = -2000000000.0; @HC@ = (int32_t)otxNew; }',
             '	}'
           )
           $call = ($callLines -join "`n").Replace('@HC@', $hc).Replace('@ATT@', $att).Replace('@TGT@', $tgt)
 
-          # Insert the call first (later position), then the helper (earlier position)
-          $t = $t.Insert($m.Index + $m.Length, "`n" + $call + "`n")
-          $t = $t.Insert($m.Index, $helper)
+          # --- Leech: hook the real drainHealth call (final damage, after armor/defense) inside combatChangeHealth ---
+          $defs = [regex]::Matches($t, '(?m)^[^\r\n;{}]*\bGame::(\w+)\s*\(')
+          $drainRx = [regex]'(?<tgt>\w+)\s*->\s*drainHealth\s*\(\s*(?<att>\w+)\s*,\s*(?<ct>[^,()]+)\s*,\s*(?<dmg>-?\w+)\s*\)\s*;'
+          $dm = $null
+          foreach ($cand in $drainRx.Matches($t)) {
+            $owner = $null
+            foreach ($d in $defs) { if ($d.Index -lt $cand.Index) { $owner = $d } else { break } }
+            if ($owner -and $owner.Groups[1].Value -eq 'combatChangeHealth') { $dm = $cand; break }
+          }
+
+          $ops = New-Object System.Collections.ArrayList
+          [void]$ops.Add(@{ Index = $m.Index; Length = 0; Text = $helper })
+          [void]$ops.Add(@{ Index = ($m.Index + $m.Length); Length = 0; Text = ("`n" + $call + "`n") })
+
+          if ($dm) {
+            $lAtt = $dm.Groups['att'].Value
+            $lTgt = $dm.Groups['tgt'].Value
+            $lDmg = $dm.Groups['dmg'].Value
+            Write-Host "Leech hook at: $($dm.Value)"
+            $ctxStart = [Math]::Max(0, $dm.Index - 600)
+            $ctxLen = [Math]::Min(1200, $t.Length - $ctxStart)
+            Set-Content -Path debug_drain.txt -Value $t.Substring($ctxStart, $ctxLen) -Encoding utf8
+            $leechLines = @(
+              '{ @ORIG@',
+              '    if(@ATT@ && @ATT@ != @TGT@ && @ATT@->getPlayer() && (@DMG@) > 0)',
+              '    {',
+              '        double otxLife = otxGetLeechPercent(@ATT@->getPlayer(), "LULifeLeech");',
+              '        double otxMana = otxGetLeechPercent(@ATT@->getPlayer(), "LUManaLeech");',
+              '        if(otxLife > 0.0)',
+              '        {',
+              '            int32_t otxHeal = (int32_t)((@DMG@) * otxLife / 100.0);',
+              '            if(otxHeal > 0)',
+              '                combatChangeHealth(COMBAT_HEALING, NULL, @ATT@, otxHeal);',
+              '        }',
+              '        if(otxMana > 0.0)',
+              '        {',
+              '            int32_t otxMn = (int32_t)((@DMG@) * otxMana / 100.0);',
+              '            if(otxMn > 0)',
+              '                combatChangeMana(NULL, @ATT@, otxMn);',
+              '        }',
+              '    }',
+              '}'
+            )
+            $leechText = ($leechLines -join "`n").Replace('@ORIG@', $dm.Value).Replace('@ATT@', $lAtt).Replace('@TGT@', $lTgt).Replace('@DMG@', $lDmg)
+            [void]$ops.Add(@{ Index = $dm.Index; Length = $dm.Length; Text = $leechText })
+          } else {
+            Write-Host "WARNING: drainHealth call not found inside combatChangeHealth - leech NOT patched"
+            "WARNING: leech not patched (drainHealth call not found in combatChangeHealth)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+
+          # Apply from the last position to the first so earlier indexes stay valid
+          foreach ($op in ($ops | Sort-Object { $_.Index } -Descending)) {
+            $t = $t.Remove($op.Index, $op.Length).Insert($op.Index, $op.Text)
+          }
           [IO.File]::WriteAllText($f.FullName, $t, $latin1)
           Copy-Item $f.FullName patched_game.cpp -Force
           Write-Host "PATCHED damage bonus in $($f.FullName)"
 
+      - name: Patch fields (disable _SAFE field conversion)
+        if: ${{ inputs.dump_only != 'true' }}
+        shell: pwsh
+        run: |
+          $f = Get-ChildItem otx -Recurse -Filter combat.cpp | Where-Object { $_.FullName -match '[\\/]src[\\/]' } | Select-Object -First 1
+          if (-not $f) { $f = Get-ChildItem otx -Recurse -Filter combat.cpp | Select-Object -First 1 }
+          if (-not $f) { Write-Host "combat.cpp not found"; exit 1 }
+          Write-Host "File: $($f.FullName)"
+
+          $latin1 = [Text.Encoding]::GetEncoding(28591)
+          $t = [IO.File]::ReadAllText($f.FullName, $latin1)
+          if ($t.Contains('OTX_NO_SAFE_FIELDS')) { Write-Host "already patched"; exit 0 }
+
+          $rx = [regex]'if\s*\(\s*\(\s*\(\s*g_game\.getWorldType\(\s*player\s*\)\s*==\s*WORLDTYPE_OPTIONAL\s*\|\|\s*g_config\.getBool\(\s*ConfigManager::OPTIONAL_PROTECTION\s*\)\s*\)\s*&&\s*!\s*tile->hasFlag\(\s*TILESTATE_HARDCOREZONE\s*\)\s*\)\s*\|\|\s*tile->hasFlag\(\s*TILESTATE_OPTIONALZONE\s*\)\s*\)'
+          $m = $rx.Match($t)
+          if (-not $m.Success) {
+            Write-Host "SAFE condition not found in combat.cpp. Lines around ITEM_FIREFIELD_SAFE:"
+            $ctx = Select-String -Path $f.FullName -Pattern 'ITEM_FIREFIELD_SAFE|OPTIONAL_PROTECTION|TILESTATE_HARDCOREZONE' -Context 4,4 | ForEach-Object { "$($_.LineNumber): $($_.Line)" }
+            $ctx
+            "ERROR: SAFE field condition not found in combat.cpp" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            $ctx | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            exit 1
+          }
+          Write-Host "Matched: $($m.Value)"
+
+          $t = $t.Remove($m.Index, $m.Length).Insert($m.Index, '/*OTX_NO_SAFE_FIELDS*/ if(false)')
+          [IO.File]::WriteAllText($f.FullName, $t, $latin1)
+          Copy-Item $f.FullName patched_combat.cpp -Force
+          Write-Host "PATCHED combat.cpp: SAFE field conversion disabled"
+
+      - name: Patch fields (show caster name on look)
+        if: ${{ inputs.dump_only != 'true' }}
+        shell: pwsh
+        run: |
+          $f = Get-ChildItem otx -Recurse -Filter combat.cpp | Where-Object { $_.FullName -match '[\\/]src[\\/]' } | Select-Object -First 1
+          if (-not $f) { $f = Get-ChildItem otx -Recurse -Filter combat.cpp | Select-Object -First 1 }
+          if (-not $f) { Write-Host "combat.cpp not found"; exit 1 }
+
+          $latin1 = [Text.Encoding]::GetEncoding(28591)
+          $t = [IO.File]::ReadAllText($f.FullName, $latin1)
+          if ($t.Contains('OTX_FIELD_OWNER_DESC')) { Write-Host "already patched"; exit 0 }
+
+          $rx = [regex]'item->setOwner\(\s*caster->getID\(\)\s*\)\s*;'
+          $m = $rx.Match($t)
+          if (-not $m.Success) {
+            Write-Host "setOwner line not found in combat.cpp"
+            "ERROR: item->setOwner(caster->getID()) not found in combat.cpp" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            exit 1
+          }
+
+          $add = $m.Value + ' /*OTX_FIELD_OWNER_DESC*/ if(player && (itemId == ITEM_MAGICWALL || itemId == ITEM_WILDGROWTH)) item->setSpecialDescription("Created by " + player->getName() + ".");'
+          $t = $t.Remove($m.Index, $m.Length).Insert($m.Index, $add)
+          [IO.File]::WriteAllText($f.FullName, $t, $latin1)
+          Copy-Item $f.FullName patched_combat.cpp -Force
+          Write-Host "PATCHED combat.cpp: caster name on magic wall / wild growth"
+
       - name: Cache Boost
+        if: ${{ inputs.dump_only != 'true' }}
         id: boostcache
         uses: actions/cache@v4
         with:
@@ -137,7 +330,7 @@ jobs:
           key: boost-1.84-msvc14.3
 
       - name: Install Boost 1.84
-        if: steps.boostcache.outputs.cache-hit != 'true'
+        if: ${{ inputs.dump_only != 'true' && steps.boostcache.outputs.cache-hit != 'true' }}
         shell: pwsh
         run: |
           curl.exe -L -o boost.exe "https://sourceforge.net/projects/boost/files/boost-binaries/1.84.0/boost_1_84_0-msvc-14.3-64.exe/download"
@@ -146,7 +339,7 @@ jobs:
           if (-not (Test-Path C:\local\boost_1_84_0\boost)) { Write-Host "Boost install failed"; exit 1 }
 
       - name: Install SDK (optional)
-        if: ${{ inputs.sdk_url != '' }}
+        if: ${{ inputs.dump_only != 'true' && inputs.sdk_url != '' }}
         shell: pwsh
         run: |
           curl.exe -L -o sdk.zip "${{ inputs.sdk_url }}"
@@ -157,6 +350,7 @@ jobs:
           Add-Content $env:GITHUB_ENV "SDK-NOBOOST=$root"
 
       - name: Cache vcpkg libs
+        if: ${{ inputs.dump_only != 'true' }}
         id: vcpkgcache
         uses: actions/cache@v4
         with:
@@ -164,13 +358,14 @@ jobs:
           key: vcpkg-otx-luajit-libxml2-mariadb-openssl-zlib-mpir-sqlite3-v1
 
       - name: Install vcpkg libs
-        if: steps.vcpkgcache.outputs.cache-hit != 'true'
+        if: ${{ inputs.dump_only != 'true' && steps.vcpkgcache.outputs.cache-hit != 'true' }}
         shell: pwsh
         run: |
           $vc = $env:VCPKG_INSTALLATION_ROOT
           & "$vc\vcpkg.exe" install luajit:x64-windows libxml2:x64-windows libmariadb:x64-windows openssl:x64-windows zlib:x64-windows mpir:x64-windows sqlite3:x64-windows --disable-metrics
 
       - name: List vcpkg libs
+        if: ${{ inputs.dump_only != 'true' }}
         shell: pwsh
         run: |
           $inst = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
@@ -180,6 +375,7 @@ jobs:
           Get-ChildItem "$inst\lib" -Filter *.lib | Select-Object -ExpandProperty Name
 
       - name: Inspect project dependencies
+        if: ${{ inputs.dump_only != 'true' }}
         shell: pwsh
         run: |
           $proj = Get-ChildItem otx -Recurse -Filter TheOTXServer.vcxproj | Select-Object -First 1
@@ -191,6 +387,7 @@ jobs:
           }
 
       - name: Build with auto-fix
+        if: ${{ inputs.dump_only != 'true' }}
         id: build
         shell: pwsh
         run: |
@@ -466,9 +663,10 @@ jobs:
                   ForEach-Object { $_.Line.Trim() } | Select-Object -Unique | Select-Object -Last 80
           } else { $s += "build.log not found" }
           $s
-          $s | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          $s | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Collect
+        if: ${{ inputs.dump_only != 'true' }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
@@ -489,6 +687,7 @@ jobs:
           Get-ChildItem out
 
       - uses: actions/upload-artifact@v4
+        if: ${{ inputs.dump_only != 'true' }}
         with:
           name: otx-windows
           path: out
@@ -498,9 +697,13 @@ jobs:
         with:
           name: otx-log
           path: |
+            dump_field.txt
+            dump_position.txt
             build.log
             vcpkg-*.log
             otx/Directory.Build.targets
             patched_game.cpp
+            patched_combat.cpp
             debug_combatChangeHealth.txt
+            debug_drain.txt
           if-no-files-found: ignore
