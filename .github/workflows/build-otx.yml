@@ -10,14 +10,22 @@ on:
         description: "SDK zip URL (only for otxserv3, leave empty for otxserv2)"
         required: false
         default: ""
+      source_url:
+        description: "YOUR server source as a direct-download zip URL (priority 1). Leave empty to use source_dir or the public clone."
+        required: false
+        default: ""
+      source_dir:
+        description: "Folder inside THIS repo that holds your server source (the folder containing 'sources'), e.g. server (priority 2)"
+        required: false
+        default: ""
       dump_only:
         description: "true = only dump source code (fast, no build)"
         required: false
         default: "false"
       patch_outfit:
-        description: "true = send mount/aura/wings (from storage 50001/50002/50003) in outfit packet"
+        description: "true = ONLY for sources that do NOT already send mount/wings. Sends mount/aura/wings from storage 50001/50002/50003. Auto-skips if the source already writes lookMount/lookWings/lookAura."
         required: false
-        default: "true"
+        default: "false"
       look_order:
         description: "Order written after addons/lookTypeEx. Must match your OTClient read order. Example: mount,aura,wings or mount,wings,aura"
         required: false
@@ -27,11 +35,53 @@ jobs:
   windows:
     runs-on: windows-2022
     steps:
-      - name: Clone OTX
+      - name: Checkout this repo (for source_dir)
+        if: ${{ inputs.source_dir != '' && inputs.source_url == '' }}
+        uses: actions/checkout@v4
+        with:
+          path: repo_src
+
+      - name: Get server source
         shell: pwsh
         run: |
-          git clone --depth 1 --branch "${{ inputs.branch }}" https://github.com/mattyx14/otxserver.git otx
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $url = '${{ inputs.source_url }}'
+          $dir = '${{ inputs.source_dir }}'
+
+          function Copy-ServerRoot([string]$from) {
+            # server root = the folder that contains 'sources' (protocolgame.cpp lives in sources)
+            $pg = Get-ChildItem $from -Recurse -Filter protocolgame.cpp -File | Select-Object -First 1
+            if (-not $pg) { Write-Host "protocolgame.cpp not found under $from"; Get-ChildItem $from | Select-Object Name; exit 1 }
+            $root = $pg.Directory.Parent.FullName
+            Write-Host "Server root: $root"
+            New-Item -ItemType Directory -Force otx | Out-Null
+            Copy-Item (Join-Path $root '*') otx -Recurse -Force
+          }
+
+          if ($url -ne '') {
+            Write-Host "Using source_url"
+            curl.exe -L -o src.zip $url
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            Expand-Archive src.zip -DestinationPath src_tmp -Force
+            Copy-ServerRoot 'src_tmp'
+            "### source: zip URL" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+          elseif ($dir -ne '') {
+            Write-Host "Using repo folder: $dir"
+            $p = Join-Path 'repo_src' $dir
+            if (-not (Test-Path $p)) { Write-Host "folder '$dir' not found in repo"; Get-ChildItem repo_src | Select-Object Name; exit 1 }
+            Copy-ServerRoot $p
+            "### source: repo folder $dir" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+          else {
+            Write-Host "Using public clone (mattyx14/otxserver, branch ${{ inputs.branch }})"
+            git clone --depth 1 --branch "${{ inputs.branch }}" https://github.com/mattyx14/otxserver.git otx
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            "### source: public clone (NOT your custom source)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+
+          $f = Get-ChildItem otx -Recurse -Filter *.cpp -File | Measure-Object
+          Write-Host "cpp files: $($f.Count)"
+          Write-Host "wings.cpp: $([bool](Get-ChildItem otx -Recurse -Filter wings.cpp -File))  mounts.cpp: $([bool](Get-ChildItem otx -Recurse -Filter mounts.cpp -File))"
 
       - name: Dump field/PZ code
         shell: pwsh
@@ -102,7 +152,7 @@ jobs:
           $out = New-Object System.Collections.Generic.List[string]
           $code = Get-ChildItem otx -Recurse -Include *.cpp,*.h -File
 
-          foreach ($pat in 'lookMount','lookmount','Outfit_t','AddCreatureOutfit','AddOutfit','parseSetOutfit','sendOutfitWindow','LuaScriptInterface::luaCreatureGetOutfit','luaDoCreatureChangeOutfit') {
+          foreach ($pat in 'lookMount','lookWings','lookWing','lookAura','lookmount','lookwing','lookaura','Wings::','Wing*','Mounts::','getCurrentMount','getCurrentWing','Outfit_t','AddCreatureOutfit','AddOutfit','parseSetOutfit','sendOutfitWindow','LuaScriptInterface::luaCreatureGetOutfit','luaDoCreatureChangeOutfit') {
             $out.Add("")
             $out.Add("################ $pat ################")
             foreach ($h in ($code | Select-String -SimpleMatch $pat -Context 3,5 | Select-Object -First 60)) {
@@ -124,7 +174,7 @@ jobs:
 
           $out.Add("")
           $out.Add("################ DATA: mounts / outfits xml ################")
-          foreach ($f in (Get-ChildItem otx -Recurse -Include mounts.xml,outfits.xml -File)) {
+          foreach ($f in (Get-ChildItem otx -Recurse -Include mounts.xml,wings.xml,outfits.xml -File)) {
             $out.Add("--- $($f.FullName)")
             foreach ($l in (Get-Content $f.FullName | Select-Object -First 40)) { $out.Add($l) }
           }
@@ -136,7 +186,8 @@ jobs:
           '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Patch outfit (mount/aura/wings from storage)
-        if: ${{ inputs.dump_only != 'true' && inputs.patch_outfit != 'false' }}
+        if: ${{ inputs.dump_only != 'true' && inputs.patch_outfit == 'true' }}
+        continue-on-error: true
         shell: pwsh
         run: |
           $latin1 = [Text.Encoding]::GetEncoding(28591)
@@ -179,6 +230,13 @@ jobs:
           if (-not $endM.Success) { Write-Host "function end not found"; exit 1 }
           $body = $t.Substring($bodyStart, $endM.Index)
           Set-Content -Path debug_AddCreatureOutfit.txt -Value ($fm.Value + $body) -Encoding utf8
+
+          # Source already writes mount/wings/aura in the outfit packet -> patching again would DESYNC the client
+          if ($body -match 'lookMount|lookWing|lookAura|getCurrentMount|getCurrentWing|getMount|getWing|getAura') {
+            Write-Host "AddCreatureOutfit already writes mount/wings/aura - outfit patch SKIPPED"
+            "### outfit patch SKIPPED: source already sends mount/wings/aura (see debug_AddCreatureOutfit.txt)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            exit 0
+          }
 
           $rx = [regex]'(?<call>(?<obj>\w+)\s*->\s*(?<fn>\w+)\s*(?<tpl><\w+>)?\s*\(\s*outfit\.(?:lookAddons|lookTypeEx)\s*\)\s*;)'
           $matches2 = $rx.Matches($body)
@@ -233,6 +291,7 @@ jobs:
 
       - name: Patch damage bonus (items damagepercent + reset storage 14335)
         if: ${{ inputs.dump_only != 'true' }}
+        continue-on-error: true
         shell: pwsh
         run: |
           $f = Get-ChildItem otx -Recurse -Filter game.cpp | Where-Object { $_.FullName -match '[\\/]src[\\/]' } | Select-Object -First 1
@@ -410,6 +469,7 @@ jobs:
 
       - name: Patch fields (disable _SAFE field conversion)
         if: ${{ inputs.dump_only != 'true' }}
+        continue-on-error: true
         shell: pwsh
         run: |
           $f = Get-ChildItem otx -Recurse -Filter combat.cpp | Where-Object { $_.FullName -match '[\\/]src[\\/]' } | Select-Object -First 1
@@ -440,6 +500,7 @@ jobs:
 
       - name: Patch fields (show caster name on look)
         if: ${{ inputs.dump_only != 'true' }}
+        continue-on-error: true
         shell: pwsh
         run: |
           $f = Get-ChildItem otx -Recurse -Filter combat.cpp | Where-Object { $_.FullName -match '[\\/]src[\\/]' } | Select-Object -First 1
