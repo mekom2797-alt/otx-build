@@ -15,9 +15,13 @@ on:
         required: false
         default: "false"
       patch_outfit:
-        description: "true = add lookAura/lookWings next to lookMount"
+        description: "true = send mount/aura/wings (from storage 50001/50002/50003) in outfit packet"
         required: false
         default: "true"
+      look_order:
+        description: "Order written after addons/lookTypeEx. Must match your OTClient read order. Example: mount,aura,wings or mount,wings,aura"
+        required: false
+        default: "mount,aura,wings"
 
 jobs:
   windows:
@@ -98,7 +102,6 @@ jobs:
           $out = New-Object System.Collections.Generic.List[string]
           $code = Get-ChildItem otx -Recurse -Include *.cpp,*.h -File
 
-          # 1) every lookMount / lookmount usage in source (with context)
           foreach ($pat in 'lookMount','lookmount','Outfit_t','AddCreatureOutfit','AddOutfit','parseSetOutfit','sendOutfitWindow','LuaScriptInterface::luaCreatureGetOutfit','luaDoCreatureChangeOutfit') {
             $out.Add("")
             $out.Add("################ $pat ################")
@@ -110,7 +113,6 @@ jobs:
             }
           }
 
-          # 2) full outfit.h / outfit.cpp (how outfits.xml + mounts are loaded)
           foreach ($n in 'outfit.h','outfit.cpp') {
             $f = $code | Where-Object { $_.Name -eq $n } | Select-Object -First 1
             if ($f) {
@@ -120,7 +122,6 @@ jobs:
             }
           }
 
-          # 3) data side
           $out.Add("")
           $out.Add("################ DATA: mounts / outfits xml ################")
           foreach ($f in (Get-ChildItem otx -Recurse -Include mounts.xml,outfits.xml -File)) {
@@ -134,72 +135,96 @@ jobs:
           ($out | Select-Object -First 250) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
-      - name: Patch aura/wings (clone of lookMount)
+      - name: Patch outfit (mount/aura/wings from storage)
         if: ${{ inputs.dump_only != 'true' && inputs.patch_outfit != 'false' }}
         shell: pwsh
         run: |
           $latin1 = [Text.Encoding]::GetEncoding(28591)
-          $report = New-Object System.Collections.Generic.List[string]
-          $files = Get-ChildItem otx -Recurse -Include *.cpp,*.h -File |
-            Where-Object { $_.FullName -match '[\\/]sources[\\/]' -and $_.Name -ne 'databasemanager.cpp' }
+          $f = Get-ChildItem otx -Recurse -Filter protocolgame.cpp | Select-Object -First 1
+          if (-not $f) { Write-Host "protocolgame.cpp not found"; exit 1 }
+          Write-Host "File: $($f.FullName)"
+          $t = [IO.File]::ReadAllText($f.FullName, $latin1)
+          if ($t.Contains('OTX_OUTFIT_EXT')) { Write-Host "already patched"; exit 0 }
 
-          $cloned = 0; $skipped = 0
-          foreach ($f in $files) {
-            $t = [IO.File]::ReadAllText($f.FullName, $latin1)
-            if ($t -cnotmatch 'lookMount') { continue }
-            if ($t.Contains('lookAura')) { $report.Add("ALREADY: $($f.FullName)"); continue }
+          # Write order (must match the client read order)
+          $map = @{ mount = 'otxM'; aura = 'otxA'; wings = 'otxW' }
+          $seq = @()
+          foreach ($n in ('${{ inputs.look_order }}' -split ',')) {
+            $k = $n.Trim().ToLower()
+            if ($map.ContainsKey($k)) { $seq += $map[$k] }
+          }
+          if ($seq.Count -ne 3 -or ($seq | Select-Object -Unique).Count -ne 3) {
+            Write-Host "look_order must contain mount, aura, wings exactly once each"
+            "ERROR: invalid look_order '${{ inputs.look_order }}'" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            exit 1
+          }
+          Write-Host "write order: $($seq -join ' ')"
 
-            $nl = if ($t.Contains("`r`n")) { "`r`n" } else { "`n" }
-            $lines = $t -split "`r?`n"
-            $res = New-Object System.Collections.Generic.List[string]
-            $prev = ''
-            for ($i = 0; $i -lt $lines.Count; $i++) {
-              $l = $lines[$i]
-              $res.Add($l)
-              $cur = $l.Trim()
-              if ($l -cmatch 'lookMount') {
-                $ok = $cur.EndsWith(';') -and
-                      -not $cur.EndsWith('\') -and
-                      ($cur -notmatch '^(if|else|for|while|return)\b') -and
-                      ($cur -notmatch '^//') -and
-                      ($prev -notmatch '^(if|else if|for|while)\b.*\)$') -and
-                      ($prev -ne 'else')
-                if ($ok) {
-                  $res.Add($l.Replace('lookMount', 'lookAura'))
-                  $res.Add($l.Replace('lookMount', 'lookWings'))
-                  $report.Add("CLONED  $($f.Name):$($i+1): $cur")
-                  $cloned++
-                } else {
-                  $report.Add("SKIPPED $($f.Name):$($i+1): $cur   <-- check manually")
-                  $skipped++
-                }
-              }
-              if ($cur -ne '') { $prev = $cur }
+          $fm = [regex]::Match($t, 'void\s+ProtocolGame::AddCreatureOutfit\s*\((?<p>[^)]*)\)\s*\{')
+          if (-not $fm.Success) {
+            $s = Select-String -Path $f.FullName -Pattern 'Outfit' | ForEach-Object { "$($_.LineNumber): $($_.Line.Trim())" }
+            $s
+            "ERROR: AddCreatureOutfit not found in protocolgame.cpp" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            $s | Select-Object -First 60 | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            exit 1
+          }
+          Write-Host "Matched: $($fm.Value)"
+
+          $cm = [regex]::Match($fm.Groups['p'].Value, 'Creature\s*\*\s*(?<n>\w+)')
+          $cn = if ($cm.Success) { $cm.Groups['n'].Value } else { 'NULL' }
+          Write-Host "creature param: $cn"
+
+          $bodyStart = $fm.Index + $fm.Length
+          $endM = [regex]::Match($t.Substring($bodyStart), '(?m)^\}')
+          if (-not $endM.Success) { Write-Host "function end not found"; exit 1 }
+          $body = $t.Substring($bodyStart, $endM.Index)
+          Set-Content -Path debug_AddCreatureOutfit.txt -Value ($fm.Value + $body) -Encoding utf8
+
+          $rx = [regex]'(?<call>(?<obj>\w+)\s*->\s*(?<fn>\w+)\s*(?:<\w+>)?\s*\(\s*outfit\.(?:lookAddons|lookTypeEx)\s*\)\s*;)'
+          $matches2 = $rx.Matches($body)
+          if ($matches2.Count -eq 0) {
+            "ERROR: no outfit.lookAddons / outfit.lookTypeEx write found (see debug_AddCreatureOutfit.txt)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            Write-Host "no write sites found"
+            exit 1
+          }
+
+          # Replace from last to first so indexes stay valid
+          $newBody = $body
+          for ($i = $matches2.Count - 1; $i -ge 0; $i--) {
+            $m = $matches2[$i]
+            $obj = $m.Groups['obj'].Value
+            $fn  = $m.Groups['fn'].Value
+            $parts = foreach ($v in $seq) {
+              if ($fn -eq 'put') { "$obj->put<uint16_t>($v);" } else { "$obj->AddU16($v);" }
             }
-            [IO.File]::WriteAllText($f.FullName, ($res -join $nl), $latin1)
+            $repl = '{ ' + $m.Groups['call'].Value + ' /*OTX_OUTFIT_EXT*/ uint16_t otxM = 0, otxA = 0, otxW = 0; otxGetLooks(' + $cn + ', otxM, otxA, otxW); ' + ($parts -join ' ') + ' }'
+            $newBody = $newBody.Remove($m.Index, $m.Length).Insert($m.Index, $repl)
           }
+          Write-Host "patched write sites: $($matches2.Count)"
 
-          # lowercase lookmount (SQL strings etc.) -> report only
-          $report.Add("")
-          $report.Add("=== lowercase 'lookmount' (SQL/DB, NOT patched - manual) ===")
-          foreach ($h in (Get-ChildItem otx -Recurse -Include *.cpp,*.h,*.sql -File | Select-String -SimpleMatch 'lookmount' -CaseSensitive)) {
-            $report.Add("$($h.Path):$($h.LineNumber): $($h.Line.Trim())")
-          }
-
-          $report | Set-Content -Path outfit_patch_report.txt -Encoding utf8
-
-          $sql = @(
-            '-- run once on your database',
-            'ALTER TABLE `players` ADD `lookaura` INT NOT NULL DEFAULT 0;',
-            'ALTER TABLE `players` ADD `lookwings` INT NOT NULL DEFAULT 0;'
+          $helperLines = @(
+            '/*OTX_OUTFIT_EXT helper: mount/aura/wings from player storage 50001/50002/50003*/',
+            'static void otxGetLooks(const Creature* c, uint16_t& m, uint16_t& a, uint16_t& w)',
+            '{',
+            '	m = a = w = 0;',
+            '	if(!c)',
+            '		return;',
+            '	Player* p = const_cast<Creature*>(c)->getPlayer();',
+            '	if(!p)',
+            '		return;',
+            '	std::string v;',
+            '	if(p->getStorage("50001", v)) m = (uint16_t)atoi(v.c_str());',
+            '	if(p->getStorage("50002", v)) a = (uint16_t)atoi(v.c_str());',
+            '	if(p->getStorage("50003", v)) w = (uint16_t)atoi(v.c_str());',
+            '}',
+            ''
           )
-          $sql | Set-Content -Path outfit_ext.sql -Encoding utf8
+          $helper = ($helperLines -join "`n") + "`n"
 
-          Write-Host "cloned lines: $cloned, skipped lines: $skipped"
-          "### outfit patch: cloned=$cloned skipped=$skipped (see outfit_patch_report.txt)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-          ($report | Select-Object -First 120) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          $t = $t.Substring(0, $fm.Index) + $helper + $fm.Value + $newBody + $t.Substring($bodyStart + $endM.Index)
+          [IO.File]::WriteAllText($f.FullName, $t, $latin1)
+          Copy-Item $f.FullName patched_protocolgame.cpp -Force
+          "### outfit patch OK: $($matches2.Count) write sites in AddCreatureOutfit, order: $($seq -join ' ')" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Patch damage bonus (items damagepercent + reset storage 14335)
         if: ${{ inputs.dump_only != 'true' }}
@@ -797,7 +822,6 @@ jobs:
             $p = Join-Path otx $d
             if (Test-Path $p) { Copy-Item $p out -Recurse }
           }
-          if (Test-Path outfit_ext.sql) { Copy-Item outfit_ext.sql out -Force }
           Get-ChildItem out
 
       - uses: actions/upload-artifact@v4
@@ -814,8 +838,8 @@ jobs:
             dump_field.txt
             dump_position.txt
             dump_outfit.txt
-            outfit_patch_report.txt
-            outfit_ext.sql
+            debug_AddCreatureOutfit.txt
+            patched_protocolgame.cpp
             build.log
             vcpkg-*.log
             otx/Directory.Build.targets
