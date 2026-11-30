@@ -180,7 +180,7 @@ jobs:
           $body = $t.Substring($bodyStart, $endM.Index)
           Set-Content -Path debug_AddCreatureOutfit.txt -Value ($fm.Value + $body) -Encoding utf8
 
-          $rx = [regex]'(?<call>(?<obj>\w+)\s*->\s*(?<fn>\w+)\s*(?:<\w+>)?\s*\(\s*outfit\.(?:lookAddons|lookTypeEx)\s*\)\s*;)'
+          $rx = [regex]'(?<call>(?<obj>\w+)\s*->\s*(?<fn>\w+)\s*(?<tpl><\w+>)?\s*\(\s*outfit\.(?:lookAddons|lookTypeEx)\s*\)\s*;)'
           $matches2 = $rx.Matches($body)
           if ($matches2.Count -eq 0) {
             "ERROR: no outfit.lookAddons / outfit.lookTypeEx write found (see debug_AddCreatureOutfit.txt)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
@@ -194,8 +194,13 @@ jobs:
             $m = $matches2[$i]
             $obj = $m.Groups['obj'].Value
             $fn  = $m.Groups['fn'].Value
+            Write-Host "write call: $($m.Groups['call'].Value)"
             $parts = foreach ($v in $seq) {
-              if ($fn -eq 'put') { "$obj->put<uint16_t>($v);" } else { "$obj->AddU16($v);" }
+              if ($m.Groups['tpl'].Success) {
+                "$obj->$fn<uint16_t>($v);"
+              } else {
+                "$obj->$fn((uint8_t)($v & 0xFF)); $obj->$fn((uint8_t)(($v >> 8) & 0xFF));"
+              }
             }
             $repl = '{ ' + $m.Groups['call'].Value + ' /*OTX_OUTFIT_EXT*/ uint16_t otxM = 0, otxA = 0, otxW = 0; otxGetLooks(' + $cn + ', otxM, otxA, otxW); ' + ($parts -join ' ') + ' }'
             $newBody = $newBody.Remove($m.Index, $m.Length).Insert($m.Index, $repl)
