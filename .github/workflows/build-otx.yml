@@ -11,9 +11,13 @@ on:
         required: false
         default: ""
       dump_only:
-        description: "true = only dump field/PZ/Position source code (fast, no build)"
+        description: "true = only dump source code (fast, no build)"
         required: false
         default: "false"
+      patch_outfit:
+        description: "true = add lookAura/lookWings next to lookMount"
+        required: false
+        default: "true"
 
 jobs:
   windows:
@@ -86,6 +90,115 @@ jobs:
           "### dump_position.txt (full file is in the otx-log artifact)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           ($out | Select-Object -First 300) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Dump outfit/mount code
+        shell: pwsh
+        run: |
+          $out = New-Object System.Collections.Generic.List[string]
+          $code = Get-ChildItem otx -Recurse -Include *.cpp,*.h -File
+
+          # 1) every lookMount / lookmount usage in source (with context)
+          foreach ($pat in 'lookMount','lookmount','Outfit_t','AddCreatureOutfit','AddOutfit','parseSetOutfit','sendOutfitWindow','LuaScriptInterface::luaCreatureGetOutfit','luaDoCreatureChangeOutfit') {
+            $out.Add("")
+            $out.Add("################ $pat ################")
+            foreach ($h in ($code | Select-String -SimpleMatch $pat -Context 3,5 | Select-Object -First 60)) {
+              $out.Add("--- $($h.Path):$($h.LineNumber)")
+              foreach ($l in $h.Context.PreContext) { $out.Add($l) }
+              $out.Add($h.Line)
+              foreach ($l in $h.Context.PostContext) { $out.Add($l) }
+            }
+          }
+
+          # 2) full outfit.h / outfit.cpp (how outfits.xml + mounts are loaded)
+          foreach ($n in 'outfit.h','outfit.cpp') {
+            $f = $code | Where-Object { $_.Name -eq $n } | Select-Object -First 1
+            if ($f) {
+              $out.Add("")
+              $out.Add("################ FILE $($f.FullName) ################")
+              foreach ($l in (Get-Content $f.FullName | Select-Object -First 700)) { $out.Add($l) }
+            }
+          }
+
+          # 3) data side
+          $out.Add("")
+          $out.Add("################ DATA: mounts / outfits xml ################")
+          foreach ($f in (Get-ChildItem otx -Recurse -Include mounts.xml,outfits.xml -File)) {
+            $out.Add("--- $($f.FullName)")
+            foreach ($l in (Get-Content $f.FullName | Select-Object -First 40)) { $out.Add($l) }
+          }
+
+          $out | Select-Object -First 4000 | Set-Content -Path dump_outfit.txt -Encoding utf8
+          "### dump_outfit.txt (full file is in the otx-log artifact)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          ($out | Select-Object -First 250) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Patch aura/wings (clone of lookMount)
+        if: ${{ inputs.dump_only != 'true' && inputs.patch_outfit != 'false' }}
+        shell: pwsh
+        run: |
+          $latin1 = [Text.Encoding]::GetEncoding(28591)
+          $report = New-Object System.Collections.Generic.List[string]
+          $files = Get-ChildItem otx -Recurse -Include *.cpp,*.h -File |
+            Where-Object { $_.FullName -match '[\\/]sources[\\/]' -and $_.Name -ne 'databasemanager.cpp' }
+
+          $cloned = 0; $skipped = 0
+          foreach ($f in $files) {
+            $t = [IO.File]::ReadAllText($f.FullName, $latin1)
+            if ($t -cnotmatch 'lookMount') { continue }
+            if ($t.Contains('lookAura')) { $report.Add("ALREADY: $($f.FullName)"); continue }
+
+            $nl = if ($t.Contains("`r`n")) { "`r`n" } else { "`n" }
+            $lines = $t -split "`r?`n"
+            $res = New-Object System.Collections.Generic.List[string]
+            $prev = ''
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              $l = $lines[$i]
+              $res.Add($l)
+              $cur = $l.Trim()
+              if ($l -cmatch 'lookMount') {
+                $ok = $cur.EndsWith(';') -and
+                      -not $cur.EndsWith('\') -and
+                      ($cur -notmatch '^(if|else|for|while|return)\b') -and
+                      ($cur -notmatch '^//') -and
+                      ($prev -notmatch '^(if|else if|for|while)\b.*\)$') -and
+                      ($prev -ne 'else')
+                if ($ok) {
+                  $res.Add($l.Replace('lookMount', 'lookAura'))
+                  $res.Add($l.Replace('lookMount', 'lookWings'))
+                  $report.Add("CLONED  $($f.Name):$($i+1): $cur")
+                  $cloned++
+                } else {
+                  $report.Add("SKIPPED $($f.Name):$($i+1): $cur   <-- check manually")
+                  $skipped++
+                }
+              }
+              if ($cur -ne '') { $prev = $cur }
+            }
+            [IO.File]::WriteAllText($f.FullName, ($res -join $nl), $latin1)
+          }
+
+          # lowercase lookmount (SQL strings etc.) -> report only
+          $report.Add("")
+          $report.Add("=== lowercase 'lookmount' (SQL/DB, NOT patched - manual) ===")
+          foreach ($h in (Get-ChildItem otx -Recurse -Include *.cpp,*.h,*.sql -File | Select-String -SimpleMatch 'lookmount' -CaseSensitive)) {
+            $report.Add("$($h.Path):$($h.LineNumber): $($h.Line.Trim())")
+          }
+
+          $report | Set-Content -Path outfit_patch_report.txt -Encoding utf8
+
+          $sql = @(
+            '-- run once on your database',
+            'ALTER TABLE `players` ADD `lookaura` INT NOT NULL DEFAULT 0;',
+            'ALTER TABLE `players` ADD `lookwings` INT NOT NULL DEFAULT 0;'
+          )
+          $sql | Set-Content -Path outfit_ext.sql -Encoding utf8
+
+          Write-Host "cloned lines: $cloned, skipped lines: $skipped"
+          "### outfit patch: cloned=$cloned skipped=$skipped (see outfit_patch_report.txt)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          ($report | Select-Object -First 120) | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           '```' | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Patch damage bonus (items damagepercent + reset storage 14335)
@@ -684,6 +797,7 @@ jobs:
             $p = Join-Path otx $d
             if (Test-Path $p) { Copy-Item $p out -Recurse }
           }
+          if (Test-Path outfit_ext.sql) { Copy-Item outfit_ext.sql out -Force }
           Get-ChildItem out
 
       - uses: actions/upload-artifact@v4
@@ -699,6 +813,9 @@ jobs:
           path: |
             dump_field.txt
             dump_position.txt
+            dump_outfit.txt
+            outfit_patch_report.txt
+            outfit_ext.sql
             build.log
             vcpkg-*.log
             otx/Directory.Build.targets
